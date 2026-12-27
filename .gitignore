@@ -1,0 +1,6 @@
+my-app
+kasaw
+build/
+.mygo/dev/
+*.tmp
+kasaw.zip
