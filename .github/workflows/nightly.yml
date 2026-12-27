@@ -1,0 +1,146 @@
+name: Nightly Release
+
+on:
+  workflow_run:
+    workflows: ["Test and Build"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+# Finish an active publish; only the newest pending run waits. Cancelling
+# mid-publish could leave a tag whose release was never created.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  publish-nightly:
+    name: Publish nightly release
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download Linux build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: molow-native-linux-amd64
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/linux
+
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: molow-native-windows-amd64
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/windows
+
+      - name: Prepare release files
+        id: meta
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          SHORT_SHA="${HEAD_SHA:0:7}"
+
+          FULL_VERSION="$(tr -d '[:space:]' < artifacts/windows/version.txt)"
+          test -n "$FULL_VERSION"
+          TAG="v${FULL_VERSION}"
+
+          {
+            echo "short_sha=${SHORT_SHA}"
+            echo "full_version=${FULL_VERSION}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+          LINUX_ASSET="molow-native-linux-amd64-${FULL_VERSION}"
+          WIN_ASSET="molow-native-windows-amd64-${FULL_VERSION}.exe"
+
+          mkdir -p release
+          test -f artifacts/linux/kasaw
+          mv artifacts/linux/kasaw "release/${LINUX_ASSET}"
+          chmod +x "release/${LINUX_ASSET}"
+
+          test -f artifacts/windows/KaSaW.exe
+          cp artifacts/windows/KaSaW.exe "release/${WIN_ASSET}"
+
+          (cd release && sha256sum \
+            "${LINUX_ASSET}" \
+            "${WIN_ASSET}" > SHA256SUMS)
+
+          cat release/SHA256SUMS
+          ls -lh release/
+
+      # Nightly is the only release channel for now, so the publish is a
+      # plain (non-prerelease) release and becomes GitHub's "latest".
+      - name: Publish nightly release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          FULL_VERSION: ${{ steps.meta.outputs.full_version }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          LATEST_DEV_TAG="$(gh release list --limit 50 --json tagName,isDraft --jq '[.[] | select(.isDraft|not) | .tagName | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+-dev\\.[0-9]+$"))] | first // ""')"
+          if [ -n "$LATEST_DEV_TAG" ]; then
+            TARGET="$(gh api "repos/${GH_REPO}/releases/tags/${LATEST_DEV_TAG}" --jq '.target_commitish')"
+            if [ "$TARGET" = "$HEAD_SHA" ]; then
+              echo "::notice::${HEAD_SHA} already published as ${LATEST_DEV_TAG}; skipping."
+              exit 0
+            fi
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          BASE_URL="https://github.com/${GH_REPO}/releases/download/${TAG}"
+          sed 's/^          //' > "$NOTES_FILE" <<EOF
+          Nightly build for commit ${HEAD_SHA} from [Test and Build](${RUN_URL}).
+
+          ## Downloads
+
+          Keep in mind that nightly = unstable.
+
+          | OS | Architecture | Download |
+          | --- | --- | --- |
+          | Windows | x86_64 | [Executable (.exe)](${BASE_URL}/molow-native-windows-amd64-${FULL_VERSION}.exe) |
+          | Linux | x86_64 | [Binary](${BASE_URL}/molow-native-linux-amd64-${FULL_VERSION}) |
+          EOF
+
+          gh release create "$TAG" \
+            --target "$HEAD_SHA" \
+            --title "Molow Native ${FULL_VERSION} (${SHORT_SHA})" \
+            --notes-file "$NOTES_FILE" \
+            release/*
+
+      - name: Prune old nightly releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          KEEP=30
+          COUNT=0
+          gh release list --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft|not) | .tagName' | while read -r tag; do
+            case "$tag" in
+              nightly)
+                echo "Pruning legacy nightly release"
+                gh release delete "$tag" --yes --cleanup-tag || echo "::warning::could not prune ${tag}"
+                ;;
+              v*-dev.*)
+                n="${tag##*.}"
+                case "$n" in
+                  ''|*[!0-9]*) continue ;;
+                esac
+                COUNT=$((COUNT + 1))
+                if [ "$COUNT" -gt "$KEEP" ]; then
+                  echo "Pruning ${tag}"
+                  gh release delete "$tag" --yes --cleanup-tag || echo "::warning::could not prune ${tag}"
+                fi
+                ;;
+            esac
+          done

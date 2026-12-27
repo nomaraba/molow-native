@@ -1,0 +1,119 @@
+name: Test and Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths-ignore: [README.md]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test-build-linux:
+    name: Test & Build (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go and restore cache
+        id: go-env
+        uses: ./.github/actions/setup-go-cached
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Vet Go packages
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Mint nightly version
+        run: |
+          VERSION="$(sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' mygo.json | head -n 1)"
+          test -n "$VERSION"
+          echo "KASAW_FULL_VERSION=${VERSION}-dev.${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Build application
+        run: go tool mygo build -platform linux/amd64 -version "$KASAW_FULL_VERSION"
+
+      - name: Record build version
+        run: echo "$KASAW_FULL_VERSION" > build/linux-amd64/version.txt
+
+      - name: Save Go cache
+        uses: ./.github/actions/save-go-cache
+        with:
+          gomodcache: ${{ steps.go-env.outputs.gomodcache }}
+          gocache: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.go-env.outputs.key }}
+          cache-matched-key: ${{ steps.go-env.outputs.cache-matched-key }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: molow-native-linux-amd64
+          path: |
+            build/linux-amd64/kasaw
+            build/linux-amd64/version.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  test-build-windows:
+    name: Test & Build (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go and restore cache
+        id: go-env
+        uses: ./.github/actions/setup-go-cached
+
+      - name: Download Go modules
+        run: go mod download
+
+      - name: Vet Go packages
+        run: go vet ./...
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Mint nightly version
+        shell: bash
+        run: |
+          VERSION="$(sed -nE 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' mygo.json | head -n 1)"
+          test -n "$VERSION"
+          echo "KASAW_FULL_VERSION=${VERSION}-dev.${{ github.run_number }}" >> "$GITHUB_ENV"
+
+      - name: Build application
+        run: go tool mygo build -platform windows/amd64 -skip-installer -version $env:KASAW_FULL_VERSION
+
+      - name: Record build version
+        run: Set-Content -Path build\windows-amd64\version.txt -Value "$env:KASAW_FULL_VERSION"
+
+      - name: Save Go cache
+        uses: ./.github/actions/save-go-cache
+        with:
+          gomodcache: ${{ steps.go-env.outputs.gomodcache }}
+          gocache: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.go-env.outputs.key }}
+          cache-matched-key: ${{ steps.go-env.outputs.cache-matched-key }}
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: molow-native-windows-amd64
+          path: |
+            build/windows-amd64/KaSaW.exe
+            build/windows-amd64/version.txt
+          if-no-files-found: error
+          retention-days: 14
